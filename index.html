@@ -14,7 +14,10 @@
     <nav class="bg-indigo-900 text-white shadow-md">
         <div class="max-w-4xl mx-auto px-4 py-4 flex justify-between items-center">
             <h1 class="text-lg font-bold tracking-wide">日商泰道公司車輛管理系統</h1>
-            <button onclick="fetchStatus()" class="text-xs bg-indigo-700 px-3 py-1.5 rounded-lg cursor-pointer">🔄 重新整理</button>
+            <div class="flex items-center gap-2">
+                <span id="sync-indicator" class="text-xs text-indigo-200 hidden">同步中…</span>
+                <button onclick="fetchStatus()" class="text-xs bg-indigo-700 px-3 py-1.5 rounded-lg cursor-pointer">🔄 重新整理</button>
+            </div>
         </div>
     </nav>
 
@@ -25,7 +28,7 @@
 
         <section class="bg-white rounded-2xl shadow-xs border border-slate-200 overflow-hidden">
             <div class="p-4 border-b border-slate-100 flex justify-between items-center">
-                <h3 class="font-bold text-slate-700">最新調度動態 (前10筆)</h3>
+                <h3 class="font-bold text-slate-700">最近借還紀錄</h3>
                 <button onclick="toggleLogsPanel()" id="logs-toggle-btn" class="text-xs text-indigo-600 font-semibold hover:underline cursor-pointer">展開明細 ↓</button>
             </div>
             <div id="logs-panel-content" class="overflow-x-auto hidden">
@@ -33,9 +36,9 @@
                     <thead>
                         <tr class="bg-slate-50 text-slate-500 text-xs border-b border-slate-200">
                             <th class="p-3">車輛</th>
-                            <th class="p-3">人員/動作</th>
-                            <th class="p-3">時間/里程</th>
-                            <th class="p-3">行駛里程</th>
+                            <th class="p-3">駕駛</th>
+                            <th class="p-3">出車 → 還車</th>
+                            <th class="p-3">里程</th>
                             <th class="p-3">自主加油</th>
                             <th class="p-3 text-center">外觀存證</th>
                         </tr>
@@ -71,9 +74,9 @@
                         <option value="Steve">Steve</option>
                     </select>
                 </div>
-                <div><label class="block text-xs font-bold text-slate-600 mb-1">出發里程數 (km) *</label><input type="number" id="checkout-mileage" class="w-full p-2 border rounded-xl text-sm font-mono focus:outline-indigo-600"></div>
+                <div><label class="block text-xs font-bold text-slate-600 mb-1">出發里程數 (km) *</label><input type="number" id="checkout-mileage" class="w-full p-2 border rounded-xl text-sm font-mono focus:outline-indigo-600"><p id="checkout-last-hint" class="text-[11px] text-slate-500 mt-1"></p></div>
             </div>
-            <div class="mt-6 flex justify-end space-x-2"><button onclick="closeModal('checkout-modal')" class="px-4 py-2 text-sm text-slate-500 cursor-pointer">取消</button><button onclick="submitCheckout()" class="px-4 py-2 text-sm bg-indigo-600 text-white rounded-xl cursor-pointer">確認出車</button></div>
+            <div class="mt-6 flex justify-end space-x-2"><button onclick="closeModal('checkout-modal')" class="px-4 py-2 text-sm text-slate-500 cursor-pointer">取消</button><button id="checkout-submit" onclick="submitCheckout()" class="px-4 py-2 text-sm bg-indigo-600 text-white rounded-xl cursor-pointer">確認出車</button></div>
         </div>
     </div>
 
@@ -114,7 +117,7 @@
             </div>
 
             <div><label class="block text-xs font-bold text-slate-600 mb-1">外觀異狀說明</label><textarea id="return-notes" rows="2" placeholder="若無請填寫「無」" class="w-full p-2 border rounded-xl text-sm focus:outline-emerald-600"></textarea></div>
-            <div class="flex justify-end space-x-2"><button onclick="closeModal('return-modal')" class="px-4 py-2 text-sm text-slate-500 cursor-pointer">取消</button><button onclick="submitReturn()" class="px-4 py-2 text-sm bg-emerald-600 text-white rounded-xl cursor-pointer">確認完整歸還</button></div>
+            <div class="flex justify-end space-x-2"><button onclick="closeModal('return-modal')" class="px-4 py-2 text-sm text-slate-500 cursor-pointer">取消</button><button id="return-submit" onclick="submitReturn()" class="px-4 py-2 text-sm bg-emerald-600 text-white rounded-xl cursor-pointer">確認完整歸還</button></div>
         </div>
     </div>
 
@@ -140,23 +143,99 @@
         let globalCars = {};
         let currentImages = { front:null, back:null, left:null, right:null };
         let cachedLogs = [];
+        let isBusy = false;      // 送出中，防止重複點擊
+        let firstLoad = true;
+
+        async function api(payload) {
+            let res = await fetch(API_URL, { method: "POST", body: JSON.stringify(payload) });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            let text = await res.text();
+            let data;
+            try { data = JSON.parse(text); } catch(e) { data = { raw: text }; }
+            if (data && (data.error || data.status === "error" || data.success === false)) {
+                let err = new Error(data.error || data.message || "後端回傳錯誤");
+                err.fromBackend = true;
+                throw err;
+            }
+            return data;
+        }
+
+        function esc(v) {
+            return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        }
+
+        const UNDO_MINUTES = 10;
+        function canUndo(car) {
+            let d = new Date(car.time);
+            if (isNaN(d.getTime())) return false;
+            let age = (Date.now() - d.getTime()) / 60000;
+            return age >= 0 && age <= UNDO_MINUTES;
+        }
+
+        // 駕駛名單：由試算表「人員」分頁維護
+        function renderDrivers(drivers) {
+            if (!drivers || !drivers.length) return;
+            const sel = document.getElementById('checkout-user');
+            const keep = sel.value;
+            sel.innerHTML = '<option value="">-- 請選擇您的姓名 --</option>' +
+                drivers.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+            sel.value = drivers.includes(keep) ? keep : '';
+        }
+
+        // 把各種時間字串統一成「2026/12/16 10:23」（台灣時間）
+        function fmtTime(str) {
+            if (!str || str === '-') return '-';
+            let s = String(str).replace(/\s*\(.*\)\s*$/, '');
+            let d = new Date(s);
+            if (isNaN(d.getTime())) return String(str);
+            let p = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false }).formatToParts(d);
+            let g = t => (p.find(x => x.type === t) || {}).value;
+            return `${g('year')}/${g('month')}/${g('day')} ${g('hour') === '24' ? '00' : g('hour')}:${g('minute')}`;
+        }
+
+        function toNum(v) { let n = parseInt(v); return isNaN(n) ? null : n; }
+
+        // 每台車的最後已知里程：優先用狀態表，沒有就從最近紀錄找
+        function lastMileageOf(plate) {
+            let car = globalCars[plate];
+            let m = car ? toNum(car.mileage) : null;
+            if (m !== null) return m;
+            let log = cachedLogs.find(l => l.plate === plate && toNum(l.mileage) !== null);
+            return log ? toNum(log.mileage) : null;
+        }
+
+        function setSyncing(on) {
+            const hint = document.getElementById('loading-hint');
+            const container = document.getElementById('car-container');
+            const sync = document.getElementById('sync-indicator');
+            if (firstLoad) {
+                hint.classList.toggle('hidden', !on);
+                container.classList.toggle('hidden', on);
+            } else {
+                hint.classList.add('hidden');
+                container.classList.remove('hidden');
+                container.classList.toggle('opacity-60', on);
+            }
+            sync.classList.toggle('hidden', !on);
+        }
 
         async function fetchStatus() {
-            document.getElementById('loading-hint').classList.remove('hidden');
-            document.getElementById('car-container').classList.add('hidden');
+            setSyncing(true);
             try {
-                let res = await fetch(API_URL, { method: "POST", body: JSON.stringify({ action: "get_status" }) });
-                let data = await res.json();
-                globalCars = data.cars;
-                renderCars(data.cars);
-                
-                if (!document.getElementById('logs-panel-content').classList.contains('hidden')) fetchLogs();
-                
-            } catch(e) { 
-                alert("雲端資料同步失敗，請確認網路連線或 Apps Script 設定。"); 
+                let [statusData, logsData] = await Promise.all([
+                    api({ action: "get_status" }),
+                    api({ action: "get_logs", limit: 30 }).catch(() => null)
+                ]);
+                globalCars = statusData.cars;
+                renderDrivers(statusData.drivers);
+                if (logsData && logsData.logs) cachedLogs = logsData.logs;
+                renderCars(globalCars);
+                if (!document.getElementById('logs-panel-content').classList.contains('hidden')) renderLogs();
+                firstLoad = false;
+            } catch(e) {
+                alert("雲端資料同步失敗，請確認網路連線或 Apps Script 設定。");
             }
-            document.getElementById('loading-hint').classList.add('hidden');
-            document.getElementById('car-container').classList.remove('hidden');
+            setSyncing(false);
         }
 
         function renderCars(cars) {
@@ -185,51 +264,82 @@
                     buttonHtml = `<button onclick="actionBtn('${car.plate}')" class="w-full py-2.5 rounded-xl text-sm font-medium text-white shadow-xs cursor-pointer bg-indigo-600 hover:bg-indigo-700">同仁出車登記</button>`;
                 }
 
+                const undoHtml = (!isLocked && canUndo(car))
+                    ? `<button onclick="undoLast('${esc(car.plate)}')" class="w-full mt-2 text-xs text-slate-500 underline cursor-pointer">登記錯了？撤銷剛才的${isOut ? '出車' : '還車'}登記（${UNDO_MINUTES} 分鐘內）</button>`
+                    : '';
+
                 return `
                     <div class="bg-white rounded-2xl shadow-xs border-t-4 ${borderClass} p-5">
                         <div class="flex justify-between items-start">
-                            <div><h3 class="font-bold text-lg">${car.name}</h3><p class="text-xs font-mono text-slate-400 mt-0.5">車牌：${car.plate}</p></div>
-                            <span class="text-xs px-2.5 py-0.5 rounded-full font-medium ${badgeClass}">${car.status}</span>
+                            <div><h3 class="font-bold text-lg">${esc(car.name)}</h3><p class="text-xs font-mono text-slate-400 mt-0.5">車牌：${esc(car.plate)}</p></div>
+                            <span class="text-xs px-2.5 py-0.5 rounded-full font-medium ${badgeClass}">${esc(car.status)}</span>
                         </div>
                         <div class="my-4 bg-slate-50 p-3 rounded-xl text-xs space-y-1 text-slate-600">
-                            <div>駕駛同仁：<span class="font-medium text-slate-800">${car.user}</span></div>
-                            <div>變更時間：<span>${car.time}</span></div>
-                            <div>當前儀表：<span>${car.mileage !== '-' ? car.mileage + ' km' : '-'}</span></div>
+                            <div>駕駛同仁：<span class="font-medium text-slate-800">${esc(car.user)}</span></div>
+                            <div>變更時間：<span>${fmtTime(car.time)}</span></div>
+                            <div>當前儀表：<span>${lastMileageOf(car.plate) !== null ? lastMileageOf(car.plate) + ' km' : '-'}</span></div>
                         </div>
                         ${buttonHtml}
+                        ${undoHtml}
                     </div>
                 `;
             }).join('');
         }
 
         async function fetchLogs() {
-            document.getElementById('history-tbody').innerHTML = `<tr><td colspan="6" class="p-4 text-center text-slate-400 italic">從雲端加載中...</td></tr>`;
+            if (!cachedLogs.length) document.getElementById('history-tbody').innerHTML = `<tr><td colspan="6" class="p-4 text-center text-slate-400 italic">從雲端加載中...</td></tr>`;
             try {
-                let res = await fetch(API_URL, { method: "POST", body: JSON.stringify({ action: "get_logs" }) });
-                let data = await res.json();
+                let data = await api({ action: "get_logs", limit: 30 });
                 cachedLogs = data.logs;
-                
-                document.getElementById('history-tbody').innerHTML = data.logs.map((log, index) => {
-                    let diffMileageText = "-";
-                    if (log.type === "還車") {
-                        let matchingCheckout = data.logs.slice(index + 1).find(l => l.plate === log.plate && l.type === "出車");
-                        if (matchingCheckout) {
-                            let diff = parseInt(log.mileage) - parseInt(matchingCheckout.mileage);
-                            if (!isNaN(diff)) diffMileageText = `<span class="text-emerald-600 font-bold">${diff} km</span>`;
-                        }
-                    }
-                    return `
-                        <tr class="hover:bg-slate-50/60 text-xs">
-                            <td class="p-3 font-bold">${log.plate}<br><span class="text-[10px] text-slate-400 font-normal">${log.name.split('(')[0]}</span></td>
-                            <td class="p-3"><span class="px-1.5 py-0.5 rounded font-medium ${log.type==='出車'?'bg-rose-50 text-rose-600':'bg-emerald-50 text-emerald-600'}">${log.type}</span><br><span class="text-slate-700 font-medium">${log.user}</span></td>
-                            <td class="p-3 text-[11px] text-slate-500">${log.time}<br>儀表: <span class="font-mono font-medium text-slate-700">${log.mileage} km</span></td>
-                            <td class="p-3 font-mono">${diffMileageText}</td>
-                            <td class="p-3 text-slate-600">${log.refuel || "-"}</td>
-                            <td class="p-3 text-center"><button onclick="viewPhotos('${log.id}')" class="text-xs text-indigo-600 font-semibold underline cursor-pointer">${log.type==='還車'?'👀 檢視影像':'-'}</button></td>
-                        </tr>
-                    `;
-                }).join('');
+                renderLogs();
             } catch(e) { document.getElementById('history-tbody').innerHTML = `<tr><td colspan="6" class="p-4 text-center text-rose-500">加載失敗，請重試。</td></tr>`; }
+        }
+
+        function renderLogs() {
+            const trips = pairTrips(cachedLogs);
+            if (!trips.length) {
+                document.getElementById('history-tbody').innerHTML = `<tr><td colspan="6" class="p-4 text-center text-slate-400">目前沒有紀錄</td></tr>`;
+                return;
+            }
+            document.getElementById('history-tbody').innerHTML = trips.map(t => {
+                const any = t.out || t.ret;
+                const user = (t.out && t.out.user) || (t.ret && t.ret.user) || '-';
+                const outTime = fmtTime(t.out.time);
+                const retTime = t.ret ? fmtTime(t.ret.time) : '<span class="px-1.5 py-0.5 rounded font-medium bg-rose-50 text-rose-600">使用中</span>';
+                const outM = t.out ? toNum(t.out.mileage) : null;
+                const retM = t.ret ? toNum(t.ret.mileage) : null;
+                const range = `${outM !== null ? outM : '?'} → ${retM !== null ? retM : '…'}`;
+                const diff = (outM !== null && retM !== null) ? `<span class="text-emerald-600 font-bold">${retM - outM} km</span>` : '';
+                return `
+                    <tr class="hover:bg-slate-50/60 text-xs">
+                        <td class="p-3 font-bold">${any.plate}<br><span class="text-[10px] text-slate-400 font-normal">${String(any.name || '').split('(')[0]}</span></td>
+                        <td class="p-3 text-slate-700 font-medium">${user}</td>
+                        <td class="p-3 text-[11px] text-slate-500 whitespace-nowrap">${outTime}<br>${retTime}</td>
+                        <td class="p-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">${range}<br>${diff}</td>
+                        <td class="p-3 text-slate-600">${t.ret ? (t.ret.refuel || '-') : '-'}</td>
+                        <td class="p-3 text-center">${t.ret ? `<button onclick="viewPhotos('${t.ret.id}')" class="text-xs text-indigo-600 font-semibold underline cursor-pointer">👀 檢視影像</button>` : '<span class="text-slate-300">-</span>'}</td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        // 把「出車」和之後同一台車的「還車」配成一趟（紀錄是新到舊排列）
+        function pairTrips(logs) {
+            const trips = [];
+            const waitingOut = {};   // 車牌 → 還在等對應出車的那一趟
+            logs.forEach(log => {
+                if (log.type === '還車') {
+                    const trip = { out: null, ret: log };
+                    trips.push(trip);
+                    waitingOut[log.plate] = trip;
+                } else if (log.type === '出車') {
+                    const trip = waitingOut[log.plate];
+                    if (trip) { trip.out = log; delete waitingOut[log.plate]; }
+                    else trips.push({ out: log, ret: null });   // 尚未還車
+                }
+            });
+            // 只有還車、出車已超出最近 10 筆範圍的，不顯示殘缺的一列
+            return trips.filter(t => t.out);
         }
 
         function toggleLogsPanel() {
@@ -252,7 +362,9 @@
                 document.getElementById('checkout-carname').value = car.name;
                 document.getElementById('checkout-title').innerText = `【出車】${car.name}`;
                 document.getElementById('checkout-user').value = '';
-                document.getElementById('checkout-mileage').value = '';
+                let last = lastMileageOf(plate);
+                document.getElementById('checkout-mileage').value = last !== null ? last : '';
+                document.getElementById('checkout-last-hint').innerText = last !== null ? `上次紀錄里程：${last} km（已自動帶入，如儀表不同請修改）` : '';
                 openModal('checkout-modal');
             } else {
                 document.getElementById('return-plate').value = plate;
@@ -275,16 +387,49 @@
             let user = document.getElementById('checkout-user').value;
             let mileage = document.getElementById('checkout-mileage').value.trim();
             if(!user || !mileage) return alert('請選取姓名並填寫出發里程！');
+            let startM = toNum(mileage);
+            if (startM === null || startM < 0) return alert('出發里程請填正確的數字！');
+            let last = lastMileageOf(plate);
+            if (last !== null && startM < last) {
+                return alert(`⚠️ 里程填寫錯誤！\n出發里程 (${startM} km) 不能小於上次紀錄的里程 (${last} km)。`);
+            }
+            if (isBusy) return;
 
-            closeModal('checkout-modal');
-            document.getElementById('car-container').classList.add('hidden');
-            document.getElementById('loading-hint').classList.remove('hidden');
+            await submitWithLock('checkout-submit', '送出中…', async () => {
+                await api({
+                    action: "checkout", plate: plate, name: name, user: user, mileage: String(startM),
+                    time: new Date().toLocaleString('zh-TW',{hour12:false})
+                });
+                closeModal('checkout-modal');
+                await fetchStatus();
+                if (!globalCars[plate] || String(globalCars[plate].status).trim() !== "出車使用中") {
+                    throw new Error('雲端狀態未更新');
+                }
+            }, '出車登記可能沒有成功寫入，請按「重新整理」確認車輛狀態後再試。');
+        }
 
-            await fetch(API_URL, { method:"POST", body: JSON.stringify({
-                action: "checkout", plate: plate, name: name, user: user, mileage: mileage,
-                time: new Date().toLocaleString('zh-TW',{hour12:false})
-            })});
-            fetchStatus();
+        // 送出時鎖住按鈕；失敗時提示，不會假裝成功
+        async function submitWithLock(btnId, busyText, fn, failMsg) {
+            if (isBusy) return false;
+            isBusy = true;
+            const btn = document.getElementById(btnId);
+            const oldText = btn.innerText;
+            btn.disabled = true; btn.innerText = busyText; btn.classList.add('opacity-60', 'cursor-wait');
+            try {
+                await fn();
+                return true;
+            } catch(e) {
+                if (e.fromBackend) {
+                    alert('❌ ' + e.message);
+                    fetchStatus();
+                } else {
+                    alert('❌ ' + failMsg + '\n（' + e.message + '）');
+                }
+                return false;
+            } finally {
+                isBusy = false;
+                btn.disabled = false; btn.innerText = oldText; btn.classList.remove('opacity-60', 'cursor-wait');
+            }
         }
 
         function compressImg(input, slot) {
@@ -301,13 +446,14 @@
                 img.onload = function() {
                     let canvas = document.createElement('canvas');
                     let ctx = canvas.getContext('2d');
-                    let max_w = 400; 
-                    let scale = max_w / img.width;
-                    canvas.width = max_w;
-                    canvas.height = img.height * scale;
+                    // 長邊最多 1280px，小圖不放大（照片改存雲端硬碟，可以保留較高畫質）
+                    let max_side = 1280;
+                    let scale = Math.min(1, max_side / Math.max(img.width, img.height));
+                    canvas.width = Math.round(img.width * scale);
+                    canvas.height = Math.round(img.height * scale);
                     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                    
-                    let base64 = canvas.toDataURL('image/jpeg', 0.6); 
+
+                    let base64 = canvas.toDataURL('image/jpeg', 0.75);
                     currentImages[slot] = base64;
                     let p = document.getElementById(`prev-${slot}`);
                     p.style.backgroundImage = `url('${base64}')`;
@@ -338,38 +484,64 @@
             }
 
             let drivenDistance = endMileage - startMileage;
+            if (isBusy) return;
 
-            closeModal('return-modal');
-            document.getElementById('car-container').classList.add('hidden');
-            document.getElementById('loading-hint').classList.remove('hidden');
-            
-            await fetch(API_URL, { method:"POST", body: JSON.stringify({
-                action: "return", plate: plate, name: name, user: user, mileage: mileage,
-                refuel: refuel, notes: notes||"無異常", images: currentImages,
-                time: new Date().toLocaleString('zh-TW',{hour12:false})
-            })});
-            
-            await fetchStatus();
-            alert(`🎉 還車成功！\n駕駛同仁: ${user}\n本次行駛里程共計：${drivenDistance} 公里。\n辛苦了！`);
+            let ok = await submitWithLock('return-submit', '送出中…', async () => {
+                await api({
+                    action: "return", plate: plate, name: name, user: user, mileage: String(endMileage),
+                    refuel: refuel, notes: notes||"無異常", images: currentImages,
+                    time: new Date().toLocaleString('zh-TW',{hour12:false})
+                });
+                closeModal('return-modal');
+                await fetchStatus();
+                if (globalCars[plate] && String(globalCars[plate].status).trim() === "出車使用中") {
+                    throw new Error('雲端狀態未更新');
+                }
+            }, '還車登記可能沒有成功寫入，請按「重新整理」確認車輛狀態後再試。');
+            if (ok) alert(`🎉 還車成功！\n駕駛同仁: ${user}\n本次行駛里程共計：${drivenDistance} 公里。\n辛苦了！`);
         }
 
         async function viewPhotos(logId) {
             openModal('photo-modal');
+            document.getElementById('photo-loading').innerText = "正在從雲端下載影像...";
             document.getElementById('photo-loading').classList.remove('hidden');
             document.getElementById('photo-grid').classList.add('hidden');
             
-            let res = await fetch(API_URL, { method:"POST", body: JSON.stringify({ action:"get_photos", logId: logId }) });
-            let data = await res.json();
-            
-            if(data.images && data.images.front) {
-                ['front','back','left','right'].forEach(s => {
-                    document.getElementById(`view-${s}`).style.backgroundImage = `url('${data.images[s]}')`;
+            let data;
+            try { data = await api({ action:"get_photos", logId: logId }); }
+            catch(e) { document.getElementById('photo-loading').innerText = "照片載入失敗，請稍後再試。"; return; }
+
+            const slots = ['front','back','left','right'];
+            if (data.images && slots.some(s => data.images[s])) {
+                slots.forEach(s => {
+                    const el = document.getElementById(`view-${s}`);
+                    el.style.backgroundImage = data.images[s] ? `url('${data.images[s]}')` : '';
+                    el.innerHTML = data.images[s] ? '' : '<div class="h-full flex items-center justify-center text-xs text-slate-400">未拍攝</div>';
                 });
                 document.getElementById('photo-loading').classList.add("hidden");
                 document.getElementById('photo-grid').classList.remove('hidden');
             } else {
                 document.getElementById('photo-loading').innerText = "💡 駕駛同仁在此次還車時，未上傳任何外觀照片。";
             }
+        }
+
+        async function undoLast(plate) {
+            const car = globalCars[plate];
+            if (!car) return;
+            const what = String(car.status).trim() === "出車使用中" ? `${car.user} 的出車登記` : '剛才的還車登記';
+            if (!confirm(`確定要撤銷 ${car.name}（${plate}）${what}嗎？\n撤銷後這筆紀錄會刪除，車輛狀態恢復成登記前。`)) return;
+            if (isBusy) return;
+            isBusy = true;
+            setSyncing(true);
+            try {
+                await api({ action: "undo", plate: plate });
+                alert('✅ 已撤銷，請重新登記正確資料。');
+            } catch(e) {
+                alert('❌ ' + (e.fromBackend ? e.message : '撤銷失敗，請重新整理後再試。（' + e.message + '）'));
+            } finally {
+                isBusy = false;
+            }
+            await fetchStatus();
         }
 
         function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
