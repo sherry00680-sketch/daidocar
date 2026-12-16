@@ -219,18 +219,30 @@
             sync.classList.toggle('hidden', !on);
         }
 
+        const LOCAL_KEY = 'daidocar_last_v1';
+
+        function applyData(data) {
+            globalCars = data.cars || {};
+            renderDrivers(data.drivers);
+            if (data.logs) cachedLogs = data.logs;
+            renderCars(globalCars);
+            if (!document.getElementById('logs-panel-content').classList.contains('hidden')) renderLogs();
+        }
+
+        // 開網頁時先顯示上次看到的資料（不用等雲端），再在背景更新成最新
+        function showLastSeen() {
+            try {
+                const saved = JSON.parse(localStorage.getItem(LOCAL_KEY) || 'null');
+                if (saved && saved.cars) { applyData(saved); firstLoad = false; }
+            } catch(e) {}
+        }
+
         async function fetchStatus() {
             setSyncing(true);
             try {
-                let [statusData, logsData] = await Promise.all([
-                    api({ action: "get_status" }),
-                    api({ action: "get_logs", limit: 30 }).catch(() => null)
-                ]);
-                globalCars = statusData.cars;
-                renderDrivers(statusData.drivers);
-                if (logsData && logsData.logs) cachedLogs = logsData.logs;
-                renderCars(globalCars);
-                if (!document.getElementById('logs-panel-content').classList.contains('hidden')) renderLogs();
+                let data = await api({ action: "get_all" });
+                applyData(data);
+                try { localStorage.setItem(LOCAL_KEY, JSON.stringify(data)); } catch(e) {}
                 firstLoad = false;
             } catch(e) {
                 alert("雲端資料同步失敗，請確認網路連線或 Apps Script 設定。");
@@ -547,7 +559,7 @@
         function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
         function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
         
-        window.onload = fetchStatus;
+        window.onload = () => { showLastSeen(); fetchStatus(); };
     </script>
 </body>
 </html>
